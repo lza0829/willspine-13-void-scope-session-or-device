@@ -2,6 +2,14 @@ from __future__ import annotations
 from app.db import db
 from app.services.common import now, row, rows
 
+# 拉回波及听法取值：会话外键 / 边端图谱。空串视为未选，运行时回退到「会话外键」。
+SCOPE_LISTENS = ("会话外键", "边端图谱")
+
+
+def effective_scope_listen(pol: dict) -> str:
+    v = (pol.get("void_scope_listen") or "").strip()
+    return v if v in SCOPE_LISTENS else "会话外键"
+
 
 def overview(device_id: int = 1) -> dict:
     with db() as conn:
@@ -241,54 +249,159 @@ def list_receipts(device_id: int | None = None) -> list[dict]:
         )
 
 
-def reconnect(session_id: int, new_client_id: str | None = None) -> dict:
+def reconnect(session_ids: int | list[int], new_client_id: str | None = None) -> dict:
+    """重连口「拉回」：把被勾中的离线会话拉回在线。
+
+    不变项：被勾中的会话失去可冲资格（其待投随重连作废）。
+    真正由「拉回波及听法」决定的是**没被勾中的同端同伴**命运：
+      - 会话外键：只作废待投行上 session_id 指向被拉回会话的待投；
+      - 边端图谱：把同一被拉回会话所属边端上的离线待投一并卷入。
+    两套绝不混用——先按选中的唯一一种听法归组，再统一扫表；sib 的冲投
+    资格必须由该听法真决定，而不是只改文案。整段读写在一个事务里，
+    任何中途退出都回滚，两笔待投与听法一并退回。
+    端怎么归组、扫表顺序是实现自由：这里以「被勾会话所属端」为唯一扫表底，
+    不另起「只扫本会话 / 扫同端全部」两套逐步脚本。
+    """
+    if isinstance(session_ids, int):
+        checked = [session_ids]
+    else:
+        checked = [int(x) for x in session_ids]
+    checked = list(dict.fromkeys(checked))  # 去重、保序
+
     with db() as conn:
         pol = row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
         if pol.get("freeze") == "是":
             return {"结果": "冻结拒连", "说明": "规钉冻结中"}
-        sess = row(conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone())
-        if not sess:
-            return {"结果": "无会话"}
+        if not checked:
+            return {"结果": "未勾会话", "说明": "重连口需先勾选至少一个离线会话"}
+
+        sess_rows = {
+            sid: row(conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
+            for sid in checked
+        }
+        missing = [sid for sid, s in sess_rows.items() if not s]
+        if missing:
+            return {"结果": "无会话", "说明": f"会话{missing}不存在"}
+
+        # 半拉回守卫：勾选里只要有一个不是离线，整单退出，不写任何待投/听法改动
+        not_offline = [sid for sid, s in sess_rows.items() if s["state"] != "离线"]
+        if not_offline:
+            return {
+                "结果": "拒拉回",
+                "说明": f"会话{not_offline}不在离线态，已整单退出，两笔待投与听法未动",
+            }
+
+        # 端怎么归组是实现自由：以被勾会话所属端集合为唯一扫表底。
+        dev_ids = sorted({s["device_id"] for s in sess_rows.values()})
         void_flag = pol.get("void_on_reconnect") == "是"
-        pending = rows(
+        listen = effective_scope_listen(pol)
+
+        def inflight_count() -> int:
+            return conn.execute(
+                "SELECT COUNT(*) AS c FROM deliveries WHERE device_id IN ({}) AND state IN ('待投','半投')".format(
+                    ",".join("?" * len(dev_ids))
+                ),
+                tuple(dev_ids),
+            ).fetchone()["c"]
+
+        before = inflight_count()
+
+        # 各被勾端待投全量取一遍：既是边端图谱的扫表底，也用于把每一笔待投报出来
+        dev_pending = rows(
             conn.execute(
-                "SELECT * FROM deliveries WHERE session_id=? AND state='待投'",
-                (session_id,),
+                "SELECT * FROM deliveries WHERE device_id IN ({}) AND state='待投' ORDER BY id".format(
+                    ",".join("?" * len(dev_ids))
+                ),
+                tuple(dev_ids),
             ).fetchall()
         )
-        actions = []
+
+        # 按唯一一种听法归组：被勾会话自作废；未勾同伴的命运只听 listen。
+        voided_ids: set[int] = set()
         if void_flag:
-            for p in pending:
+            for p in dev_pending:
+                if p["session_id"] in checked:
+                    doomed = True  # 被勾中，失去可冲资格
+                elif listen == "边端图谱":
+                    doomed = True  # 同端离线堆一并卷入
+                else:  # 会话外键：未勾同伴不受波及
+                    doomed = False
+                if doomed:
+                    conn.execute(
+                        "UPDATE deliveries SET state=?, reason=? WHERE id=?",
+                        ("作废", f"拉回作废/{listen}", p["id"]),
+                    )
+                    conn.execute("UPDATE wills SET state=? WHERE id=?", ("作废", p["will_id"]))
+                    voided_ids.add(p["id"])
+
+        # 两笔待投逐笔报处置：被波及的作废，其余仍待投
+        actions = []
+        for p in dev_pending:
+            act = "作废" if p["id"] in voided_ids else "仍待投"
+            actions.append(
+                {"投递ID": p["id"], "会话ID": p["session_id"], "主题": p["topic"], "动作": act}
+            )
+
+        # 只把被勾会话拉回在线；未勾的 sib 绝不顺手拉在线
+        for sid in checked:
+            if new_client_id:
                 conn.execute(
-                    "UPDATE deliveries SET state=?, reason=? WHERE id=?",
-                    ("作废", "重连作废", p["id"]),
+                    "UPDATE sessions SET state=?, client_id=? WHERE id=?",
+                    ("在线", new_client_id, sid),
                 )
-                conn.execute("UPDATE wills SET state=? WHERE id=?", ("作废", p["will_id"]))
-                actions.append({"投递ID": p["id"], "动作": "作废"})
-        else:
-            for p in pending:
-                actions.append({"投递ID": p["id"], "动作": "仍待投"})
-        cid = new_client_id or sess["client_id"]
-        cur = conn.execute(
-            "INSERT INTO sessions(device_id, client_id, state, attached_will_id, opened_at) VALUES (?,?,?,?,?)",
-            (sess["device_id"], cid, "在线", None, now()),
-        )
-        new_sid = cur.lastrowid
+            else:
+                conn.execute("UPDATE sessions SET state=? WHERE id=?", ("在线", sid))
+
+        after = inflight_count()
+        diff = after - before  # 互证在途差：拉回前后两个整数相减
+
+        # 事件读分笔：拉回（只勾的会话）一条；每笔待投波及一条；在途差一条。
+        # 事件按各投递所属端落，避免把乙的流水混进甲的事件读。
+        for sid in checked:
+            dev_of = sess_rows[sid]["device_id"]
+            conn.execute(
+                "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                (
+                    dev_of,
+                    "拉回",
+                    f"会话{sid}->在线;听法={listen};作废={len(voided_ids)};void={void_flag}",
+                    now(),
+                ),
+            )
+        for p in dev_pending:
+            act = "作废" if p["id"] in voided_ids else "仍待投"
+            conn.execute(
+                "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                (p["device_id"], "拉回波及", f"投递{p['id']}(会话{p['session_id']})->{act}", now()),
+            )
         conn.execute(
             "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
-            (
-                sess["device_id"],
-                "重连",
-                f"旧{session_id}->新{new_sid};void={void_flag};pending={len(pending)}",
-                now(),
-            ),
+            (dev_ids[0], "互证在途", f"前={before};后={after};差={diff}", now()),
         )
+
         return {
             "结果": "已重连",
-            "旧会话": session_id,
-            "新会话": row(conn.execute("SELECT * FROM sessions WHERE id=?", (new_sid,)).fetchone()),
+            "勾选会话": checked,
+            "旧会话": checked[0],
+            "会话": row(conn.execute("SELECT * FROM sessions WHERE id=?", (checked[0],)).fetchone()),
+            "拉回波及听法": listen,
             "规钉作废": "是" if void_flag else "否",
             "待投处置": actions,
+            "同端待投": [
+                {
+                    "投递ID": p["id"],
+                    "会话ID": p["session_id"],
+                    "主题": p["topic"],
+                    "状态": row(
+                        conn.execute("SELECT * FROM deliveries WHERE id=?", (p["id"],)).fetchone()
+                    )["state"],
+                    "可冲": "是" if p["id"] not in voided_ids else "否",
+                }
+                for p in dev_pending
+            ],
+            "互证在途前": before,
+            "互证在途后": after,
+            "互证在途差": diff,
         }
 
 

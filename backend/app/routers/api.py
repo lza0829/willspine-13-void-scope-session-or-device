@@ -34,7 +34,8 @@ class VoidIn(BaseModel):
 
 
 class ReconnectIn(BaseModel):
-    会话ID: int
+    会话ID: int | None = None
+    勾选会话: list[int] | None = None
     新客户端号: str | None = None
 
 
@@ -43,6 +44,7 @@ class PolicyIn(BaseModel):
     自动投递: str | None = None
     重连作废: str | None = None
     冻结: str | None = None
+    拉回波及听法: str | None = None
 
 
 class HalfStartIn(BaseModel):
@@ -118,7 +120,8 @@ def receipts(端ID: int | None = None):
 
 @router.post("/重连口")
 def reconnect(body: ReconnectIn):
-    return S.reconnect(body.会话ID, body.新客户端号)
+    ids = body.勾选会话 if body.勾选会话 else ([body.会话ID] if body.会话ID is not None else [])
+    return S.reconnect(ids, body.新客户端号)
 
 
 @router.get("/规钉页")
@@ -133,6 +136,7 @@ def policy_set(body: PolicyIn):
         auto_fire=body.自动投递,
         void_on_reconnect=body.重连作废,
         freeze=body.冻结,
+        void_scope_listen=body.拉回波及听法,
     )
 
 

@@ -24,15 +24,36 @@ export function formatResult(data) {
     skip.add("新会话");
   }
   if (data.规钉作废 != null) lines.push(`规钉作废：${data.规钉作废}`);
+  if (data.拉回波及听法 != null) lines.push(`拉回波及听法：${data.拉回波及听法}`);
+  if (Array.isArray(data.勾选会话)) lines.push(`勾选会话：${data.勾选会话.join("、")}`);
   if (Array.isArray(data.待投处置)) {
     if (!data.待投处置.length) lines.push("待投处置：无");
     else {
       lines.push("待投处置：");
       data.待投处置.forEach((a) => {
-        lines.push(`  投递${a.投递ID} → ${a.动作}`);
+        const sess = a.会话ID != null ? `(会话${a.会话ID})` : "";
+        const topic = a.主题 ? `：${a.主题}` : "";
+        lines.push(`  投递${a.投递ID}${sess}${topic} → ${a.动作}`);
       });
     }
     skip.add("待投处置");
+  }
+  if (Array.isArray(data.同端待投)) {
+    if (data.同端待投.length) {
+      lines.push("同端待投：");
+      data.同端待投.forEach((p) => {
+        lines.push(`  投递${p.投递ID}(会话${p.会话ID}·${p.主题}) → ${p.状态} · 可冲${p.可冲}`);
+      });
+    }
+    skip.add("同端待投");
+  }
+  if (data.互证在途前 != null && data.互证在途后 != null) {
+    lines.push(
+      `互证在途：前 ${data.互证在途前} · 后 ${data.互证在途后} · 差 ${data.互证在途差}`
+    );
+    skip.add("互证在途前");
+    skip.add("互证在途后");
+    skip.add("互证在途差");
   }
 
   if (data.会话 && typeof data.会话 === "object") {
@@ -61,7 +82,7 @@ export function formatResult(data) {
     lines.push(`投影 ${data.id} · ${data.kind} · ${data.projection}`);
   } else if (data.id != null && data.ttl_sec != null) {
     lines.push(
-      `规钉已存 · TTL ${data.ttl_sec}秒 · 自动投递 ${data.auto_fire} · 重连作废 ${data.void_on_reconnect} · 冻结 ${data.freeze}`
+      `规钉已存 · TTL ${data.ttl_sec}秒 · 自动投递 ${data.auto_fire} · 重连作废 ${data.void_on_reconnect} · 冻结 ${data.freeze} · 拉回波及听法 ${data.void_scope_listen || "（未选）"}`
     );
   }
 
